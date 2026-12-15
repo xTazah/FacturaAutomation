@@ -4,7 +4,7 @@ DEFAULTS = {
     "window_width": 1280,
     "window_height": 720,
     "camera_source": "0",
-    "openai_model": "gpt-4o-mini",
+    "openai_model": "gpt-4.1-mini",
     "google_sheets_enabled": False,
 }
 

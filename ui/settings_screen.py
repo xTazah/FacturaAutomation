@@ -21,7 +21,7 @@ class SettingsScreen(tk.Frame):
         inner.grid_columnconfigure(1, weight=1)
 
         self.camera_var = tk.StringVar(value=str(settings_manager.get("camera_source", "0")))
-        self.model_var = tk.StringVar(value=settings_manager.get("openai_model", "gpt-4o-mini"))
+        self.model_var = tk.StringVar(value=settings_manager.get("openai_model", "gpt-4.1-mini"))
         self.sheets_var = tk.BooleanVar(value=settings_manager.get("google_sheets_enabled", False))
 
         self._entry_row(inner, 0, "Camera source", self.camera_var,
@@ -55,7 +55,7 @@ class SettingsScreen(tk.Frame):
 
     def save_settings(self):
         self.settings_manager.set("camera_source", self.camera_var.get().strip())
-        self.settings_manager.set("openai_model", self.model_var.get().strip() or "gpt-4o-mini")
+        self.settings_manager.set("openai_model", self.model_var.get().strip() or "gpt-4.1-mini")
         self.settings_manager.set("google_sheets_enabled", bool(self.sheets_var.get()))
         self.create_toast("Settings saved", 2500)
 

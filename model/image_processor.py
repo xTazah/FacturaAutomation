@@ -160,7 +160,7 @@ class ImageProcessorThread(threading.Thread):
             system_prompt = file.read()
 
         response = self.openai.chat.completions.create(
-            model=self.settings_manager.get("openai_model", "gpt-4o-mini"),
+            model=self.settings_manager.get("openai_model", "gpt-4.1-mini"),
             messages=[
                 {"role": "system", "content": system_prompt},
                 {
