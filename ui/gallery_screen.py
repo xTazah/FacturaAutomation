@@ -213,7 +213,7 @@ class DetailPanel(tk.Frame):
         self.pill.set(record.status)
 
         content = tk.Frame(self.body, bg=theme.SURFACE)
-        content.pack(fill=tk.BOTH, expand=True, pady=(14, 0))
+        content.pack(fill=tk.X, pady=(14, 0))
 
         # straightened factura (or the raw photo while it's not processed yet)
         source = record.thumbnail
@@ -248,7 +248,7 @@ class DetailPanel(tk.Frame):
                      anchor="w", wraplength=170, justify="left").pack(side=tk.LEFT, fill=tk.X)
 
         bottom = tk.Frame(self.body, bg=theme.SURFACE)
-        bottom.pack(fill=tk.X, side=tk.BOTTOM)
+        bottom.pack(fill=tk.X, pady=(18, 0))
 
         if record.status == "Done":
             self._summary(bottom, factura.get("TableSummary") or [])

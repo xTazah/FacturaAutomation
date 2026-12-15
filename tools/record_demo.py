@@ -1,4 +1,4 @@
-"""Records a demo GIF of the app: capture two sample facturas, then watch them get processed.
+"""Records a demo GIF of the app: capture a sample factura, then watch it get processed.
 
 Usage (from the repo root):
     python tools/record_demo.py [--out demo.gif] [--photos demo]
@@ -49,8 +49,14 @@ def save_gif(frames, path, width):
         frame = frame.convert("RGB")
         h = int(frame.height * width / frame.width)
         scaled.append(frame.resize((width, h), Image.LANCZOS))
-    # one shared palette keeps colors stable and the file small
-    palette = scaled[len(scaled) // 2].quantize(colors=128, method=Image.Quantize.MEDIANCUT)
+    # one shared palette (sampled across the whole recording) keeps colors stable and the file small
+    samples = scaled[:: max(1, len(scaled) // 6)]
+    sheet = Image.new("RGB", (width, sum(f.height for f in samples)))
+    y = 0
+    for f in samples:
+        sheet.paste(f, (0, y))
+        y += f.height
+    palette = sheet.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
     quantized = [f.quantize(palette=palette, dither=Image.Dither.NONE) for f in scaled]
     quantized[0].save(path, save_all=True, append_images=quantized[1:], duration=int(1000 / FPS),
                       loop=0, optimize=True, disposal=1)
@@ -108,11 +114,9 @@ def main():
     # timeline (ms after start)
     steps = [
         (600, start_recording),
-        (2200, lambda: camera().take_photo()),
-        (3200, lambda: camera()._next_sample(1)),
-        (4600, lambda: camera().take_photo()),
-        (5800, lambda: main_screen.show_screen("gallery")),
-        (6000, wait_until_done),
+        (2400, lambda: camera().take_photo()),
+        (3600, lambda: main_screen.show_screen("gallery")),
+        (3800, wait_until_done),
     ]
     for delay, action in steps:
         root.after(delay, action)

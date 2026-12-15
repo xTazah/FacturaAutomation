@@ -85,7 +85,7 @@ class CameraScreen(tk.Frame):
             self.view.create_text(w / 2, h / 2, text="No camera signal", fill=theme.MUTED, font=theme.FONT_TITLE)
 
         hint = "Align the factura inside the frame"
-        if self.camera.is_static:
+        if self.camera.is_static and len(self.camera.paths) > 1:
             hint = f"{self.camera.label}   ·   ← → switch photo   ·   Space to capture"
         theme.round_rect(self.view, w / 2 - 230, 16, w / 2 + 230, 48, r=16, fill=theme.SURFACE, outline=theme.BORDER)
         self.view.create_text(w / 2, 32, text=hint, fill=theme.TEXT, font=theme.FONT_BODY)
