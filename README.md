@@ -29,7 +29,11 @@ The preprocessed image is analyzed using OpenAI’s GPT-4 API (Vision) with a st
 6. Data Storage: Extracted information is stored in Google Sheets using the Google Sheets API, formatted as required. Digitalization of the invoices is complete.
 
 ## 🚀 How to Run This Project
-[Instructions to be added]
+1. `python -m venv .venv` and `pip install -r requirements.txt`
+2. Create a `.env` with `OPENAI_API_KEY=...` (plus `GOOGLE_APPLICATION_CREDENTIALS_JSON` and `GOOGLE_SHEET_ID` if you want the Sheets export)
+3. `python app.py`
+
+No webcam? Set the camera source in Settings to a folder of photos, e.g. `demo`. `python tools/record_demo.py` records a demo GIF using the redacted sample photos in `demo/`.
 
 ## ⚠️ Legal Disclaimer on OpenAI API Usage
 This project is intended strictly for testing and demonstration purposes as a proof of concept. It is not designed for production use or for processing real, sensitive data. No actual invoices or personal data are sent to the OpenAI API in this project.

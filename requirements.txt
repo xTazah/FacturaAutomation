@@ -1,0 +1,9 @@
+opencv-python
+pillow
+numpy
+openai
+python-dotenv
+pydantic
+watchdog
+google-auth
+google-api-python-client

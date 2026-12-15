@@ -1,212 +1,184 @@
 import base64
-from io import BytesIO
 import json
-import threading
-import openai
 import os
-import dotenv
-from queue import Queue, Empty
-from PIL import Image, PngImagePlugin
+import threading
+from io import BytesIO
+from queue import Empty
+
 import cv2
+import dotenv
 import numpy as np
-from pydantic import ValidationError
+from PIL import Image
+
 from model.ai.response_format import Factura
 from utils.exceptions import NoFacturaFoundException
-from model.google_sheets_manager import GoogleSheetsManager
 
 dotenv.load_dotenv()
 
-openai_api_key = os.getenv('OPENAI_API_KEY')
-openai.api_key = openai_api_key
+SYSTEM_PROMPT_PATH = os.path.join("model", "ai", "system_prompt.txt")
+TEMPLATE_PATH = os.path.join("utils", "blank_factura.png")
+
 
 class ImageProcessorThread(threading.Thread):
-    def __init__(self, image_queue: Queue, shutdown_event):
-        super().__init__(daemon=True)  # terminate with main program
+    """Takes captured images from the queue, straightens the factura, extracts it with an LLM
+    and (optionally) writes it to Google Sheets."""
 
-        self.image_queue = image_queue
+    def __init__(self, gallery, settings_manager, shutdown_event):
+        super().__init__(daemon=True)  # terminate with main program
+        self.gallery = gallery
+        self.settings_manager = settings_manager
         self.shutdown_event = shutdown_event
 
-        # sift detector for 
         self.sift = cv2.SIFT_create()
-        # FLANN-based matcher
         FLANN_INDEX_KDTREE = 1
-        index_params = dict(algorithm=FLANN_INDEX_KDTREE, trees=5)
-        search_params = dict(checks=50) #ToDo check if other number of checks is better (performance and accuracy)
+        self.flann = cv2.FlannBasedMatcher(dict(algorithm=FLANN_INDEX_KDTREE, trees=5), dict(checks=50))
 
-        self.flann = cv2.FlannBasedMatcher(index_params, search_params)
-
-        self.template_img =  cv2.cvtColor(cv2.imread('utils/blank_factura.png'), cv2.COLOR_BGR2GRAY)
+        self.template_img = cv2.cvtColor(cv2.imread(TEMPLATE_PATH), cv2.COLOR_BGR2GRAY)
         self.template_keypoints, self.template_descriptors = self.sift.detectAndCompute(self.template_img, None)
 
-        self.google_sheets_manager = GoogleSheetsManager()
+        self._openai = None
+        self._sheets = None
 
+    # --------------------------------------------------------------- loop
     def run(self):
-        retry = 0
         while not self.shutdown_event.is_set():
             try:
-                # get next image, if empty after retry (max 10) sec throws exception and check for shutdown (equal to time.sleep(retry))
-                image_path = self.image_queue.get(timeout= retry)
-
-                self.process_image(image_path)
-
-                # mark the task as done (idk why but this is important?)
-                self.image_queue.task_done()
-
-                retry = 0
+                image_path = self.gallery.image_queue.get(timeout=0.5)
             except Empty:
-                retry = min(retry + 1, 10) #increase wait time
-                #print(f"Queue empty. Waiting {retry} second{'s' if retry != 1 else ''}")
                 continue
+            try:
+                self.process_image(image_path)
+            finally:
+                self.gallery.image_queue.task_done()
 
     def process_image(self, image_path):
-        img = Image.open(image_path).copy()
-        
-        # update metadata to indicate processing started
-        metadata = PngImagePlugin.PngInfo()
-        metadata.add_text("status", "Processing")
-        img.save(image_path, "PNG", pnginfo=metadata)
-        
+        from model.gallery import PROCESSING, DONE, NO_FACTURA, ERROR
+
+        self.gallery.update(image_path, status=PROCESSING, error=None)
         try:
-            img = self.preprocess_image(img)
+            with Image.open(image_path) as img:
+                img = img.convert("RGB")
 
-            factura:Factura = self.send_to_openai(img)
+            warped = self.preprocess_image(img)
+            warped_path = os.path.join(self.gallery.processed_directory, os.path.basename(image_path))
+            warped.save(warped_path)
+            self.gallery.update(image_path, warped_path=warped_path)
 
-            #ToDo: write to google sheets api
-            self.google_sheets_manager.insert_factura_to_sheet(factura)
+            factura = self.send_to_openai(self.crop_for_ai(warped))
+            self.gallery.update(image_path, factura=factura.model_dump(mode="json"))
 
-            # update metadata
-            metadata.add_text("status", "Completed")
-            metadata.add_text("factura", factura.InvoiceNumber)
-            img.save(image_path, "PNG", pnginfo=metadata)
+            if self.settings_manager.get("google_sheets_enabled", False):
+                self.sheets.insert_factura_to_sheet(factura)
+                sheets = "written"
+            else:
+                sheets = "disabled"
+            self.gallery.update(image_path, status=DONE, sheets=sheets)
 
         except NoFacturaFoundException:
-            metadata.add_text("factura", "False")
-            metadata.add_text("status", "Completed")
-            img.save(image_path, "PNG", pnginfo=metadata)
-
+            self.gallery.update(image_path, status=NO_FACTURA)
         except Exception as e:
-            print(e)
-            metadata.add_text("status", "Error")
-            img.save(image_path, "PNG", pnginfo=metadata)
+            print(f"Error processing {image_path}: {e}")
+            self.gallery.update(image_path, status=ERROR, error=self._short_error(e))
 
+        record = self.gallery.get(image_path)
+        if record is not None:
+            self.gallery.persist(record)
         print(f"Processed image: {image_path}")
 
-    def preprocess_image(self, img, threshold:float = 0.7):
-        """
-        Method locates a factura inside the passed image and returns it cropped, scaled, and transformed to 3:4 aspect ratio
-        Throws an exception if no factura is found.
-        
-        Parameters:
-            img (PIL.Image.Image): The image to process.
-            threshold (float): The threshold for feature matching.
+    @staticmethod
+    def _short_error(e):
+        message = getattr(e, "message", None) or str(e)
+        return message.splitlines()[0][:160]
 
-        Returns:
-            PIL.Image.Image: The processed factura image.
+    # -------------------------------------------------------- preprocessing
+    def preprocess_image(self, img, threshold: float = 0.7, target_height: int = 1200):
+        """Locates the factura in the photo and returns it straightened to the template's 3:4 shape.
+
+        Raises NoFacturaFoundException if the template can't be matched.
         """
-        print("Preprocessing")
-        
-        # conver to grayscale for beter matching
         img_gray = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2GRAY)
 
-        # detect keypoints and descriptors for image
-        img_keypoints, image_descriptors = self.sift.detectAndCompute(img_gray, None)
+        # SIFT is scale invariant, large photos only cost time
+        scale = min(1.0, 1600 / max(img_gray.shape))
+        small = cv2.resize(img_gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        img_keypoints, image_descriptors = self.sift.detectAndCompute(small, None)
+        if image_descriptors is None or len(image_descriptors) < 2:
+            raise NoFacturaFoundException("No features found in the image.")
 
         matches = self.flann.knnMatch(image_descriptors, self.template_descriptors, k=2)
+        good_matches = [m for m, n in (p for p in matches if len(p) == 2) if m.distance < threshold * n.distance]
 
-        # filter good matchse ("lowe's ratio test")
-        good_matches = []
-        for m, n in matches:
-            if m.distance < threshold * n.distance:
-                good_matches.append(m)
-
-        # different similar parts (or regions of the picture) are "matches" --> https://docs.opencv.org/3.4/d1/de0/tutorial_py_feature_homography.html
         MIN_MATCH_COUNT = 10
-        if len(good_matches) > MIN_MATCH_COUNT:
-            # get source and destintion points from matches
-            src_pts = np.float32([self.template_keypoints[m.trainIdx].pt for m in good_matches]).reshape(-1, 1, 2)
-            dst_pts = np.float32([img_keypoints[m.queryIdx].pt for m in good_matches]).reshape(-1, 1, 2)
-
-            # calculates homography
-            M, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
-
-            h, w = self.template_img.shape
-
-            # points for the template's corners and map them with homography
-            pts = np.float32([[0, 0], [0, h], [w, h], [w, 0]]).reshape(-1, 1, 2)
-            dst = cv2.perspectiveTransform(pts, M)
-
-            #always return in 3/4 format
-            target_height = 600
-            target_width = int(target_height * 3 / 4)
-
-            # calculate corners for warping
-            dst_corners = np.float32([[0, 0], [0, target_height], [target_width, target_height], [target_width, 0]])
-
-            # warps perspective 
-            M_warp = cv2.getPerspectiveTransform(dst, dst_corners)
-            factura_warped = cv2.warpPerspective(np.array(img), M_warp, (target_width, target_height))
-
-            #crop out everything thats not needed to reduce img size (vision tokens are expensive openai angrE)
-            factura_cropped = factura_warped[125:target_height - 175, 0:target_width]
-
-            return Image.fromarray(factura_cropped)
-        else:
+        if len(good_matches) <= MIN_MATCH_COUNT:
             raise NoFacturaFoundException("No factura found in the image.")
-        
-    def encode_image(self,img):
-        # saves to buffer and then encodes to base64
+
+        src_pts = np.float32([self.template_keypoints[m.trainIdx].pt for m in good_matches]).reshape(-1, 1, 2)
+        dst_pts = np.float32([img_keypoints[m.queryIdx].pt for m in good_matches]).reshape(-1, 1, 2) / scale
+
+        M, _ = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
+        if M is None:
+            raise NoFacturaFoundException("Could not align the factura.")
+
+        h, w = self.template_img.shape
+        corners = cv2.perspectiveTransform(np.float32([[0, 0], [0, h], [w, h], [w, 0]]).reshape(-1, 1, 2), M)
+
+        target_width = int(target_height * 3 / 4)
+        target = np.float32([[0, 0], [0, target_height], [target_width, target_height], [target_width, 0]])
+        M_warp = cv2.getPerspectiveTransform(corners, target)
+        warped = cv2.warpPerspective(np.array(img), M_warp, (target_width, target_height))
+        return Image.fromarray(warped)
+
+    @staticmethod
+    def crop_for_ai(warped):
+        """Drops the logo header and the footer; vision tokens are expensive."""
+        w, h = warped.size
+        return warped.crop((0, int(h * 125 / 600), w, int(h * (600 - 175) / 600)))
+
+    # ------------------------------------------------------------------ AI
+    @property
+    def openai(self):
+        if self._openai is None:
+            from openai import OpenAI
+            self._openai = OpenAI()
+        return self._openai
+
+    @property
+    def sheets(self):
+        if self._sheets is None:
+            from model.google_sheets_manager import GoogleSheetsManager
+            self._sheets = GoogleSheetsManager()
+        return self._sheets
+
+    @staticmethod
+    def encode_image(img):
         buffered = BytesIO()
         img.save(buffered, format="PNG")
-        return base64.b64encode(buffered.getvalue()).decode('utf-8')
+        return base64.b64encode(buffered.getvalue()).decode("utf-8")
 
-    def send_to_openai(self,cropped_image):
-        base64_image = self.encode_image(cropped_image)
-        with open('./model/ai/system_prompt.txt', 'r') as file:
+    def send_to_openai(self, cropped_image) -> Factura:
+        with open(SYSTEM_PROMPT_PATH, "r", encoding="utf-8") as file:
             system_prompt = file.read()
 
-        response = openai.ChatCompletion.create(
-            model="gpt-4o-mini",
+        response = self.openai.chat.completions.create(
+            model=self.settings_manager.get("openai_model", "gpt-4o-mini"),
             messages=[
-                {
-                    "role": "system",
-                    "content": system_prompt 
-                },
+                {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
                     "content": [
                         {
                             "type": "image_url",
-                            "image_url": {
-                                "url": f"data:image/jpeg;base64,{base64_image}"
-                            }
+                            "image_url": {"url": f"data:image/png;base64,{self.encode_image(cropped_image)}"},
                         }
-                    ]
-                }
+                    ],
+                },
             ],
-            temperature=0.63,
+            temperature=0,
             max_tokens=2048,
-            top_p=1,
-            frequency_penalty=0,
-            presence_penalty=0,
-            response_format= {
-                'type': 'json_schema',
-                'json_schema': 
-                {
-                    "name":"factura", 
-                    "schema": Factura.model_json_schema()
-                }
-            }  
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "factura", "schema": Factura.model_json_schema()},
+            },
         )
-        print(response)
-
-        content_json_str = response["choices"][0]["message"]["content"]
-
-        content_dict = json.loads(content_json_str)
-
-        try:
-            factura = Factura(**content_dict)
-            print(factura)
-        except ValidationError as e:
-            print("Error casting to Factura:", e)
-
-        return factura
+        content = json.loads(response.choices[0].message.content)
+        return Factura(**content)
