@@ -2,6 +2,8 @@
 # 📄 Factura Automation
 This project, Factura Automation, is written in Python and serves as a proof of concept for automating the digitization of handwritten invoices (spanish: factura) for Matchpoint Sports Canarias. It enables users to photograph, process, and store invoice data in Google Sheets. Note: This tool is solely intended as a demonstration and is not intended for production use or as a commissioned tool.
 
+![Demo: a factura is captured, aligned and read into structured data](docs/demo.gif)
+
 ## ⚙️ Project Overview
 The project encompasses several components:
 
